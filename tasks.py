@@ -130,6 +130,7 @@ def summary(c):
 
     pattern = f'at-{date.today().year}-*.log'
     results = []
+    requests = []
 
     # Go from newest to oldest, until events with only one run are found. This
     # way, we get the latest events of run n, then n-1, towards 1.
@@ -139,6 +140,10 @@ def summary(c):
         with log.open('r') as f:
             for line in f:
                 e = json.loads(line)
+
+                # Collect all request retry events
+                if e['event'].startswith('request.'):
+                    requests.append(e)
 
                 if e.get('event') not in ('test.setup', 'test.call'):
                     continue
@@ -158,18 +163,42 @@ def summary(c):
 
     results.sort(key=lambda e: e['time'])
 
+    # List of possible test outcomes
+    known_outcomes = {'passed', 'failed', 'skipped', 'xfailed', 'xpassed'}
+
     # Gather statistics
     successes = sum(
         1 for r in results
         if r['outcome'] == 'passed' and r['run'] == 1)
 
-    reruns = [
-        r for r in results
-        if r['outcome'] == 'passed' and r['run'] != 1]
+    skipped = sum(
+        1 for r in results
+        if r['outcome'] == 'skipped' and r['run'] == 1)
 
-    failures = [
-        r for r in results
-        if r['outcome'] != 'passed' and r['run'] == maxrun]
+    reruns = sum(
+        1 for r in results
+        if r['outcome'] == 'passed' and r['run'] != 1)
+
+    failures = sum(
+        1 for r in results
+        if r['outcome'] == 'failed' and r['run'] == maxrun)
+
+    xfailed = sum(
+        1 for r in results
+        if r['outcome'] == 'xfailed' and r['run'] == maxrun)
+
+    xpassed = sum(
+        1 for r in results
+        if r['outcome'] == 'xpassed' and r['run'] == maxrun)
+
+    unknowns = sum(
+        1 for r in results
+        if r['outcome'] not in known_outcomes)
+
+    maintenance_retries = sum(
+        sum(1 for status in r['history'] if status == 503)
+        for r in requests
+        if r['retries'])
 
     print("# Test Run Summary")
     print("")
@@ -177,27 +206,56 @@ def summary(c):
     if successes:
         print(f"✅ {successes} tests passed on the first try.\n")
 
+    if skipped:
+        print(f"ℹ️ {skipped} tests were skipped.\n")
+
+    if xfailed:
+        print(f"🥹‍ {xfailed} tests failed as expected (XFAIL).\n")
+
+    if xpassed:
+        print(f"‍🤨 {xpassed} tests passed unexpectedly (XPASS).\n")
+
+    if unknowns:
+        print(f"🛸 {unknowns} tests had an unknown outcome.\n")
+
     if reruns and maxrun == 2:
-        print(f"⚠️ {len(reruns)} passed after a rerun.\n")
+        print(f"⚠️ {reruns} passed after a rerun.\n")
 
     if reruns and maxrun > 2:
-        print(f"⚠️ {len(reruns)} passed after multiple reruns.\n")
+        print(f"⚠️ {reruns} passed after multiple reruns.\n")
 
     if failures:
-        print(f"⛔️ {len(failures)} did not pass at all.\n")
+        print(f"⛔️ {failures} did not pass at all.\n")
 
-    if reruns or failures:
-        print("## Failures")
+    if maintenance_retries:
+        print(
+            f"🚧 A total of {maintenance_retries} requests were retried "
+            "due to API maintenance.\n"
+        )
+
+    detailed_results = [r for r in results if r['outcome'] != 'passed']
+
+    if detailed_results:
+        print("## Detailed Results")
         print("")
 
-        for failed in (r for r in results if r['error']):
+        for r in detailed_results:
             print('<details><summary><code>', end='')
-            print(f"{failed['test']}: {failed['short_error']}", end='')
+            test_name = r.get('test', 'UnknownTest')
+            short_error = r.get('short_error') or f"{r['outcome']}"
+            print(f"{test_name}: {short_error}", end='')
             print('</code></summary>')
             print('')
-            print('```python')
-            print(failed['error'])
-            print('```')
+
+            # Full error block, if available
+            full_error = r.get('error')
+            if full_error:
+                print('```python')
+                print(full_error)
+                print('```')
+            else:
+                print(f"`{r['outcome']}` (detailed result unavailable)")
+
             print('')
             print('</details>')
             print('')
@@ -210,6 +268,11 @@ def implemented_tests_table(c):
     headers = ['Category', 'Test Name', 'Images']
     rows = []
 
+    # Exclude certain files from the table
+    exclude_list = [
+        'test_infrastructure.py'
+    ]
+
     # Special cases for capitalizing test category titles
     category_capitalization = {
         'floating ip': 'Floating IP',
@@ -217,6 +280,10 @@ def implemented_tests_table(c):
     }
 
     for module_path in sorted(Path('.').glob('test_*.py')):
+        # Exclude certain files from the table
+        if module_path.name in exclude_list:
+            continue
+
         module = importlib.import_module(module_path.stem)
         cat = module_path.stem.replace('test_', '').replace('_', ' ')
         cat = category_capitalization.get(cat, cat.title())

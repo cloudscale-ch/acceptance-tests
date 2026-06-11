@@ -9,6 +9,8 @@ from api import API
 from constants import API_URL
 from constants import LOCKS_PATH
 from constants import RUNNER_ID
+from constants import CUSTOM_IMAGE_ALPINE_URL
+from constants import CUSTOM_IMAGE_DEBIAN_URL
 from contextlib import contextmanager
 from datetime import datetime
 from datetime import timedelta
@@ -53,9 +55,6 @@ EXCLUDE = (
     'pfsense',
 )
 
-# Supported custom image formats.
-CUSTOM_IMAGE_FORMATS = ['raw', 'qcow2']
-
 # Function names containing this expression are tested with all/common images
 generatable_fn = re.compile(r'_(?P<kind>all|common)_images($|_)')
 
@@ -73,7 +72,7 @@ def pytest_addoption(parser):
     parser.addoption(
         '--default-image',
         action='store',
-        default='debian-12',
+        default='debian-13',
         help='Default image slug to use for tests',
     )
 
@@ -427,6 +426,13 @@ def function_api(request):
 
 
 @pytest.fixture(scope='function')
+def api(function_api):
+    """ An alias for function_api. """
+
+    yield function_api
+
+
+@pytest.fixture(scope='function')
 def create_server(request, function_api, image):
     """ Factory to launch function scoped VMs. """
 
@@ -452,7 +458,7 @@ def prober(create_server_for_session):
     """ Server acting as a jump-host for servers without public IP address. """
 
     return create_server_for_session(
-        image='debian-12', use_private_network=True)
+        image='debian-13', use_private_network=True)
 
 
 @pytest.fixture(scope='function')
@@ -650,25 +656,25 @@ def private_network(create_private_network):
     return create_private_network()
 
 
-@pytest.fixture(scope='session', params=CUSTOM_IMAGE_FORMATS)
+@pytest.fixture(scope='session', params=['raw', 'qcow2', 'iso'])
 def custom_alpine_image(request, upload_custom_image):
     """ A session scoped custom Alpine image. """
 
     return upload_custom_image(
         img_name='Alpine',
-        img='https://at-images.objects.lpg.cloudscale.ch/alpine',
+        img=CUSTOM_IMAGE_ALPINE_URL,
         firmware_type='bios',
         fmt=request.param
     )
 
 
-@pytest.fixture(scope='session', params=CUSTOM_IMAGE_FORMATS)
-def custom_ubuntu_uefi_image(request, upload_custom_image):
-    """ A session scoped custom Ubuntu UEFI image. """
+@pytest.fixture(scope='session', params=['raw', 'qcow2'])
+def custom_debian_uefi_image(request, upload_custom_image):
+    """ A session scoped custom Debian UEFI image. """
 
     return upload_custom_image(
-        img_name='Ubuntu UEFI',
-        img='https://at-images.objects.lpg.cloudscale.ch/ubuntu',
+        img_name='Debian UEFI',
+        img=CUSTOM_IMAGE_DEBIAN_URL,
         firmware_type='uefi',
         fmt=request.param
     )
@@ -685,8 +691,8 @@ def upload_custom_image(request, session_api, zone):
 
         # All images are expanded to raw and then hashed, so the hash is not
         # per-format, but always refers to raw.
-        md5 = requests.get(f'{img}.md5').text
-        sha256 = requests.get(f'{img}.sha256').text
+        md5 = requests.get(f'{img}.{fmt}.md5').text.strip()
+        sha256 = requests.get(f'{img}.{fmt}.sha256').text.strip()
 
         image = CustomImage(
             request=request,
@@ -706,10 +712,16 @@ def upload_custom_image(request, session_api, zone):
             raise RuntimeError(f"Failed to import {url}")
 
         if image.checksums['md5'] != md5:
-            raise RuntimeError(f"Wrong MD5 for {url}: {md5}")
+            raise RuntimeError(
+                f"Wrong MD5 for {url}: '{md5}', "
+                f"expected '{image.checksums['md5']}'"
+            )
 
         if image.checksums['sha256'] != sha256:
-            raise RuntimeError(f"Wrong SHA-256 for {url}: {sha256}")
+            raise RuntimeError(
+                f"Wrong SHA-256 for {url}: '{sha256}', "
+                f"expected '{image.checksums['sha256']}'"
+            )
 
         return image
 
@@ -742,7 +754,7 @@ def create_load_balancer(request, function_api, zone):
 @pytest.fixture(scope='function')
 def create_backend_server(prober, create_server, image):
 
-    def factory(private_network, name='backend', ssl=False):
+    def factory(private_network, name='backend', ssl=False, protocol='tcp'):
 
         backend = create_server(
             name=name,
@@ -756,6 +768,7 @@ def create_backend_server(prober, create_server, image):
             backend,
             private_network,
             ssl,
+            protocol,
         )
 
         return backend
@@ -786,6 +799,7 @@ def create_load_balancer_scenario(request, function_api, zone, prober, image,
                 ssl,
                 allowed_cidrs,
                 pool_protocol,
+                listener_protocol='tcp',
                 name='lb',
                 frontend_subnet=None,
                 health_monitor_http_config=None,
@@ -811,6 +825,7 @@ def create_load_balancer_scenario(request, function_api, zone, prober, image,
                 'name': f'backend{i + 1}',
                 'private_network': private_network,
                 'ssl': ssl,
+                'protocol': pool_protocol,
             }
             for i in range(num_backends)
         ))
@@ -828,6 +843,7 @@ def create_load_balancer_scenario(request, function_api, zone, prober, image,
             pool,
             port,
             allowed_cidrs,
+            protocol=listener_protocol,
             name=f'{name}-port-{port}',
         )
 
@@ -836,7 +852,8 @@ def create_load_balancer_scenario(request, function_api, zone, prober, image,
             load_balancer.add_health_monitor(pool, health_monitor_type,
                                              health_monitor_http_config)
 
-        wait_for_load_balancer_ready(load_balancer, prober, port, ssl)
+        wait_for_load_balancer_ready(load_balancer, prober, port, ssl,
+                                     listener_protocol)
 
         return load_balancer, listener, pool, backends, private_network
 

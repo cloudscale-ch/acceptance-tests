@@ -1,5 +1,6 @@
 import atexit
 import os
+import pytest
 import re
 import socket
 import time
@@ -12,6 +13,7 @@ from constants import REPEATED_WHITE_SPACE
 from constants import RESOURCE_CREATION_CONCURRENCY_LIMIT
 from constants import RESOURCE_NAME_PREFIX
 from constants import RUNTIME_PATH
+from constants import SERVER_START_STAGGERING_TIME
 from constants import SERVER_START_TIMEOUT
 from contextlib import closing
 from contextlib import contextmanager
@@ -31,6 +33,7 @@ from paramiko.ssh_exception import NoValidConnectionsError
 from paramiko.ssh_exception import SSHException
 from pathlib import Path
 from psutil import Process
+from requests.exceptions import HTTPError
 from testinfra.backend.paramiko import ParamikoBackend
 from types import SimpleNamespace
 from typing import Generator
@@ -166,7 +169,24 @@ def in_parallel(factory, instances=None, count=None):
 
         s1, s2 = in_parallel(some_function, count=2)
 
+    Servers sharing the same server_group are separated by a short delay
+    to avoid race conditions during parallel creation.
+
     """
+
+    def needs_group_delay(instances):
+        group_ids = []
+
+        for instance in instances:
+            if not isinstance(instance, dict):
+                continue
+
+            groups = instance.get('server_groups') or []
+            group_ids.extend(groups)
+
+        # If the list is longer than the set it has duplicate elements and
+        # delaying is necessary
+        return len(group_ids) > len(set(group_ids))
 
     def create(instance):
         if isinstance(instance, dict):
@@ -181,13 +201,28 @@ def in_parallel(factory, instances=None, count=None):
     assert instances or count
     assert None in (instances, count)
 
-    if count:
+    if instances:
+        # Expand instance list, it might be a generator
+        instances = list(instances)
+    elif count:
         instances = [{}] * count
 
-    max_workers = RESOURCE_CREATION_CONCURRENCY_LIMIT
+    delay_creation = needs_group_delay(instances)
 
-    with ThreadPoolExecutor(max_workers=max_workers) as pool:
-        return tuple(pool.map(create, instances))
+    max_workers = RESOURCE_CREATION_CONCURRENCY_LIMIT
+    staggering_delay = SERVER_START_STAGGERING_TIME
+
+    if delay_creation:
+        with ThreadPoolExecutor(max_workers=max_workers) as pool:
+            results = []
+            for index, instance in enumerate(instances):
+                if index > 0:
+                    time.sleep(staggering_delay)
+                results.append(pool.submit(create, instance))
+            return tuple(f.result() for f in results)
+    else:
+        with ThreadPoolExecutor(max_workers=max_workers) as pool:
+            return tuple(pool.map(create, instances))
 
 
 def oneliner(text, shrink=True):
@@ -689,7 +724,23 @@ def setup_lbaas_http_test_server(backend, ssl=False):
     '''))
 
 
-def setup_lbaas_backend(backend, backend_network, ssl=False):
+def setup_lbaas_udp_test_server(backend):
+    """ Start a simple UDP server that returns a static response. """
+    msg = f'Backend server running on {backend.name} {backend.uuid}'
+
+    # Run the UDP echo server as a transient systemd service
+    # UDP echo server with 'pipes' option to prevent race condition where echo
+    # exits before socat writes UDP data to stdin (avoiding intermittent
+    # broken pipe errors)
+    backend.run(oneliner(f'''
+        systemd-run
+        --user
+        --unit lbaas-udp-echo-server
+        socat -v UDP4-RECVFROM:8000,fork SYSTEM:"echo {msg}.",pipes
+    '''))
+
+
+def setup_lbaas_backend(backend, backend_network, ssl=False, protocol='tcp'):
     """ Configures a server to work as an LBaaS test HTTP backend.
 
     The server is plugged into the backend network and a simple HTTP test
@@ -707,7 +758,12 @@ def setup_lbaas_backend(backend, backend_network, ssl=False):
     backend.enable_dhcp_in_networkd(backend.interfaces[-1])
 
     # Setup the HTTP test server
-    setup_lbaas_http_test_server(backend, ssl)
+    if protocol in ('tcp', 'proxy', 'proxyv2'):
+        setup_lbaas_http_test_server(backend, ssl)
+    elif protocol == 'udp':
+        setup_lbaas_udp_test_server(backend)
+    else:
+        raise AssertionError(f'Unknown protocol: {protocol}')
 
 
 def wait_for_url_ready(url, prober, content=None, timeout=90):
@@ -727,8 +783,19 @@ def wait_for_url_ready(url, prober, content=None, timeout=90):
     )
 
 
+def wait_for_udp_response(ip, prober, timeout):
+    def assert_udp_response():
+        assert 'Backend server' in prober.udp_get(ip, 80)
+
+    retry_for(seconds=timeout).or_fail(
+        assert_udp_response,
+        msg=f'Assertion not met within {timeout}s.'
+    )
+
+
 def wait_for_load_balancer_ready(load_balancer, prober, port=None, ssl=False,
-                                 timeout=90, content=None, ip_version=4):
+                                 protocol='tcp', timeout=90, content=None,
+                                 ip_version=4):
     """ Waits for the load balancer to become operational. """
 
     if port is None:
@@ -738,12 +805,17 @@ def wait_for_load_balancer_ready(load_balancer, prober, port=None, ssl=False,
     load_balancer.wait_for('running', seconds=120)
 
     # Wait for the LB to serve content
-    wait_for_url_ready(
-        build_http_url(load_balancer.vip(ip_version), port=port, ssl=ssl),
-        prober,
-        content,
-        timeout,
-    )
+    if protocol == 'tcp':
+        wait_for_url_ready(
+            build_http_url(load_balancer.vip(ip_version), port=port, ssl=ssl),
+            prober,
+            content,
+            timeout,
+        )
+    elif protocol == 'udp':
+        wait_for_udp_response(load_balancer.vip(ip_version), prober, timeout)
+    else:
+        raise AssertionError(f'Unknown protocol: {protocol}')
 
 
 def unique(iterable):
@@ -789,4 +861,34 @@ def extract_short_error(longrepr):
         if line.startswith('>'):
             break
 
-    return prev[1:].strip()
+    return prev and prev[1:].strip() or prev
+
+
+@contextmanager
+def skip_test_when(match, reason=None):
+    """ Wraps a block of code and skips the test with the given reason, if
+    an exception occurs whose string contains the given "match".
+
+    By default, if no reason is given, it equals the match string.
+
+    If there is a match, pytest.skip raises an exception that causes pytest
+    to show the test as skipped. If there is none, the exception is re-raised
+    as-is.
+
+    """
+
+    reason = reason or match
+
+    try:
+        yield
+    except HTTPError as e:
+        if match in str(e) or match in e.response.text:
+            pytest.skip(reason)
+
+        raise
+
+    except Exception as e:
+        if match in str(e):
+            pytest.skip(reason)
+
+        raise

@@ -1,3 +1,4 @@
+import re
 import secrets
 import textwrap
 import tempfile
@@ -29,6 +30,11 @@ from util import oneliner
 from util import RESOURCE_NAME_PREFIX
 from util import SERVER_START_TIMEOUT
 from uuid import uuid4
+from warnings import warn
+
+
+class DADFailed(Exception):
+    pass
 
 
 class CloudscaleResource:
@@ -51,6 +57,13 @@ class CloudscaleResource:
                 return self.spec[name]
 
         raise AttributeError(f'Attribute does not exist: {name}')
+
+    @classmethod
+    def from_href(cls, request, api, href, **kwargs):
+        resource = cls(request, api, **kwargs)
+        resource.info['href'] = href
+        resource.refresh()
+        return resource
 
     @classmethod
     def factory(cls, **defaults):
@@ -247,6 +260,31 @@ class Server(CloudscaleResource):
 
         raise NotImplementedError("No suitable HTTP client found")
 
+    def udp_get(self, ip, port, timeout=1):
+        """ Sends UDP data to IP:port and returns the received response
+        (if any). Raises AssertionError on error or empty response.
+        """
+
+        if self.run('command -v socat').exit_status == 0:
+            result = self.run(oneliner(f'''
+                echo -n "hi {ip}" |
+                socat -t {timeout} - UDP:{ip}:{port}
+            '''))
+
+            if result.exit_status != 0:
+                raise AssertionError(
+                    f"socat failed with exit status {result.exit_status}:\n"
+                    f"stdout: {result.stdout}\n"
+                    f"stderr: {result.stderr}"
+                )
+
+            stdout = result.stdout.strip()
+            if stdout == "":
+                raise AssertionError(f"stdout is empty")
+            return stdout
+
+        raise NotImplementedError("No suitable UDP client found (nc or socat)")
+
     def create_host(self, timeout):
         """ Creates the testinfra host.
 
@@ -298,7 +336,36 @@ class Server(CloudscaleResource):
 
         # Validate IPv6 if necessary
         if self.spec['use_ipv6'] and self.has_public_interface:
-            self.wait_for_non_tentative_ipv6()
+            timeout = 60
+
+            for attempt in range(2):
+
+                # There is an issue with DAD on recently used IPv6 addresses,
+                # rarely observed during automated tests, which launch loads
+                # of VMs in quick succession.
+                #
+                # When this happens, we force DAD to be repeated once, by
+                # removing, then re-adding the IPV6 address on the public
+                # interface.
+
+                try:
+                    self.wait_for_non_tentative_ipv6(timeout=timeout)
+                except DADFailed as e:
+                    if attempt == 0:
+                        # Output a warning at the end of the test run
+                        warn(f"DAD failed on first try: {' '.join(e.args)}")
+
+                        # Wait for the fabric cache to expire
+                        time.sleep(15)
+
+                        # Re-add IPv6, to trigger DAD
+                        self.readd_public_ipv6()
+
+                        # Use a lower timeout for the second try
+                        timeout = 30
+                    else:
+                        raise e
+
             self.wait_for_ipv6_default_route()
 
             # By default, `ndisc_notify` is turned off in most Linux
@@ -344,24 +411,48 @@ class Server(CloudscaleResource):
         address = str(self.ip('public', 6))
         until = datetime.utcnow() + timedelta(seconds=timeout)
 
-        while datetime.utcnow() <= until:
-            preferred = self.output_of('sudo ip a | grep -v tentative')
+        preferred = re.compile(
+            fr'^\s+inet6 {address}/[1-9][0-9]{{1,2}} scope global'
+            fr'(?!.+(tentative|deprecated))')
 
-            if address in preferred:
-                return
+        while datetime.utcnow() <= until:
+            output = self.output_of('sudo ip a')
+
+            if 'dadfailed' in output:
+                raise DADFailed(f"DAD failed. Last output: {output}")
+
+            for line in output.splitlines():
+                if preferred.match(line):
+                    return
 
             time.sleep(1)
 
-        raise Timeout('Wait for non-tentative IPv6 timed-out')
+        raise Timeout(
+            f'Wait for non-tentative IPv6 timed-out. Last output: {output}')
+
+    @with_trigger('server.reset-public-ipv6')
+    def readd_public_ipv6(self):
+        """ Removes, then adds the public IPv6 address, to trigger DAD. """
+
+        address = self.ip('public', 6)
+        interface = self.public_interface.name
+
+        self.assert_run(f'sudo ip -6 addr del {address} dev {interface}')
+        self.assert_run(f'sudo ip -6 addr add {address} dev {interface}')
 
     @with_trigger('server.wait-for-ipv6-default-route')
     def wait_for_ipv6_default_route(self, timeout=30):
         until = datetime.utcnow() + timedelta(seconds=timeout)
 
+        # Match the legacy output, as well as the more modern next-hop id way:
+        # - modern: default nhid 0123456789 via fe80::1 dev
+        # - legacy: default via fe80::1
+        route = re.compile(r'(default nhid \w+|default) via fe80::1 dev')
+
         while datetime.utcnow() <= until:
             ipv6_routes = self.output_of('sudo ip -6 route')
 
-            if 'default via fe80::1 dev' in ipv6_routes:
+            if route.search(ipv6_routes):
                 return
 
             time.sleep(1)
@@ -394,6 +485,27 @@ class Server(CloudscaleResource):
             time.sleep(0.5)
 
         raise Timeout(f"Timed out waiting for {self}:{port} to be {state}")
+
+    @with_trigger('server.wait-for-text-in-file')
+    def wait_for_text_in_file(self, path, text, timeout=30):
+        """ Waits for a text in a file.
+
+        Checks the output of a given file
+        and waits until a certain message is printed.
+        """
+
+        until = datetime.utcnow() + timedelta(seconds=timeout)
+
+        while datetime.utcnow() <= until:
+            vm_log = self.output_of(f'sudo cat {path}')
+
+            if text in vm_log:
+                return
+
+            time.sleep(2.5)
+
+        raise Timeout(
+            f"Timed out waiting for {self}:{path} to contain {text}")
 
     @with_trigger('server.update')
     def update(self, **properties):
@@ -559,8 +671,15 @@ class Server(CloudscaleResource):
         else:
             address = ip
 
-        key = self.output_of(
+        output = self.output_of(
             f'ssh-keyscan -t ed25519 {address} | cut -d " " -f 2-3')
+
+        key = next(
+            (
+                line for line in output.splitlines()
+                if line.startswith('ssh-ed25519')
+            ), None
+        )
 
         if not key:
             return None
@@ -670,7 +789,15 @@ class Server(CloudscaleResource):
         return self.host.interface(self.nth_interface_name(1))
 
     def ip_address_config(self, iface_type, ip_version, network=None):
-        for interface in self.interfaces:
+
+        # If the server object does not have an interace config (i.e., when the
+        # server was not successfully launched), we return None.
+        try:
+            interfaces = self.interfaces
+        except AttributeError:
+            return None
+
+        for interface in interfaces:
             if network and not interface['network']['uuid'] == network:
                 continue
 
@@ -783,6 +910,20 @@ class Server(CloudscaleResource):
                         matches.append(address)
 
         return matches
+
+    @property
+    def root_volume(self):
+        """ Returns a Volume resource representing the root volume. """
+
+        volume = self.volumes[0]
+
+        return Volume.from_href(
+            self.request,
+            self.api,
+            volume['href'],
+            size=volume['size_gb'],
+            zone=self.zone['slug'],
+        )
 
     @with_trigger('server.scale-root')
     def scale_root_disk(self, new_size):
@@ -988,15 +1129,31 @@ class FloatingIP(CloudscaleResource):
 
 class Volume(CloudscaleResource):
 
-    def __init__(self, request, api, size, zone, volume_type='ssd'):
+    def __init__(
+        self,
+        request,
+        api,
+        size=None,
+        zone=None,
+        volume_type='ssd',
+        volume_snapshot_uuid=None,
+    ):
         super().__init__(request, api)
 
-        self.spec = {
-            'name': f'{RESOURCE_NAME_PREFIX}-{uuid4().hex[:8]}',
-            'size_gb': size,
-            'type': volume_type,
-            'zone': zone
-        }
+        name = f'{RESOURCE_NAME_PREFIX}-{uuid4().hex[:8]}'
+
+        if volume_snapshot_uuid:
+            self.spec = {
+                'name': name,
+                'volume_snapshot_uuid': volume_snapshot_uuid,
+            }
+        else:
+            self.spec = {
+                'name': name,
+                'size_gb': size,
+                'type': volume_type,
+                'zone': zone
+            }
 
     @with_trigger('volume.create')
     def create(self):
@@ -1017,6 +1174,53 @@ class Volume(CloudscaleResource):
     @with_trigger('volume.detach')
     def detach(self):
         self.update(server_uuids=[])
+
+    @with_trigger('volume.snapshot')
+    def snapshot(self, name, timeout=30):
+        snapshot = self.api.post(
+            '/volume-snapshots',
+            json={'name': name, 'source_volume': self.uuid},
+        ).json()
+
+        end = datetime.now() + timedelta(seconds=timeout)
+        while datetime.now() < end:
+            if snapshot['status'] == 'available':
+                break
+
+            snapshot = self.api.get(
+                f'/volume-snapshots/{snapshot["uuid"]}').json()
+
+        else:
+            raise Timeout(
+                f'Snapshotting took longer than {timeout} seconds. Current '
+                f'snapshot status is {snapshot["status"]}.'
+            )
+
+        return snapshot
+
+    @with_trigger('volume.revert')
+    def revert(self, snapshot, timeout=120):
+        self.api.post(
+            f'/volumes/{self.uuid}/revert',
+            json={'snapshot': snapshot["uuid"]},
+            # This request does not support tagging
+            add_tags=False,
+        )
+        self.refresh()
+
+        end = datetime.now() + timedelta(seconds=timeout)
+        while datetime.now() < end:
+            self.refresh()
+            if self.current_operation is None:
+                break
+
+            time.sleep(1)
+
+        else:
+            raise Timeout(
+                f'Reverting snapshot took longer than {timeout} seconds. '
+                f'Current status is "{self.current_operation}".'
+            )
 
 
 class ServerGroup(CloudscaleResource):
@@ -1263,7 +1467,7 @@ class LoadBalancer(CloudscaleResource):
             json={
                 'name': f'{RESOURCE_NAME_PREFIX}-listener-{name}',
                 'pool': pool['uuid'],
-                'protocol': 'tcp',
+                'protocol': protocol,
                 'protocol_port': protocol_port,
                 'allowed_cidrs': allowed_cidrs or [],
             }).json())

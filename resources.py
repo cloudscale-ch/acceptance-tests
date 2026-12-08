@@ -1025,7 +1025,7 @@ class Server(CloudscaleResource):
 
             self.put_file(f.name, remote_filename, sudo)
 
-    def enable_dhcp_in_networkd(self, interface):
+    def enable_dhcp_in_networkd(self, interface, use_routes='true'):
         """ Additional private network interfaces have to be explicitly
         configured to use DHCP, to get an IP address.
 
@@ -1041,6 +1041,9 @@ class Server(CloudscaleResource):
 
                 [Network]
                 DHCP=yes
+
+                [DHCPv4]
+                UseRoutes={use_routes}
             """),
             sudo=True,
         )
@@ -1501,3 +1504,71 @@ class LoadBalancer(CloudscaleResource):
         for i in range(count):
             assert (prober.http_get(self.build_url(url='/hostname', port=port))
                     == backend.name)
+
+
+class Router(CloudscaleResource):
+
+    def __init__(self, request, api, name, zone, internet_gateway):
+
+        super().__init__(request, api)
+        self.spec = {
+            'name': generate_server_name(request, name),
+            'zone': zone,
+            'internet_gateway': internet_gateway,
+        }
+        self.interfaces = []
+        self.extra_routes = []
+
+    @with_trigger('router.create')
+    def create(self):
+        self.info = self.api.post('/routers', json=self.spec).json()
+
+    @with_trigger('router.update')
+    def update(self, **properties) -> None:
+        self.api.patch(self.href, json=properties)
+
+    @with_trigger('router.add-interface')
+    def add_interface(self, network, subnet, address):
+        self.interfaces.append(self.api.post(
+            f'routers/{self.uuid}/interfaces',
+            json={
+                'network': network,
+                'addresses': [{"subnet": subnet, "address": address}]
+            },
+            # This request does not support tagging
+            add_tags=False).json())
+        return self.interfaces[-1]
+
+    @with_trigger('router.remove-interface')
+    def remove_interface(self, interface):
+        self.api.delete(f'routers/{self.uuid}/interfaces/{interface["uuid"]}')
+        self.interfaces = [x for x in self.interfaces
+                           if x['uuid'] != interface["uuid"]]
+
+    @with_trigger('router.add-extra_route')
+    def add_extra_route(self, destination, next_hop):
+        self.extra_routes.append(self.api.post(
+            f'routers/{self.uuid}/extra-routes',
+            json={
+                'destination': destination,
+                'next_hop': next_hop
+            },
+            # This request does not support tagging
+            add_tags=False).json())
+        return self.extra_routes[-1]
+
+    @with_trigger('reouter.remove-extra-routes')
+    def remove_extra_route(self, extra_route):
+        self.api.delete(
+            f'routers/{self.uuid}/extra-routes/{extra_route["uuid"]}')
+        self.extra_routes = [x for x in self.extra_routes
+                             if x['uuid'] != extra_route["uuid"]]
+
+    # will be removed when interfaces become a toplevel resource
+    def delete(self):
+        for extra_route in self.extra_routes:
+            self.remove_extra_route(extra_route)
+        for interface in self.interfaces:
+            self.remove_interface(interface)
+        self.api.delete(self.href)
+        self.info = {}

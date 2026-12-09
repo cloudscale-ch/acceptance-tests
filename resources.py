@@ -154,6 +154,15 @@ class Server(CloudscaleResource):
         if isinstance(self.spec['image'], dict):
             self.spec['image'] = self.spec['image']['slug']
 
+        # Hardcodes the default root volume size for flatcar images, which are
+        # bigger than 10GB. The correct long term fix is to provide the minimum
+        # root volume size on the images API.
+        if (
+                self.spec['image'] == 'flatcar-stable'
+                and 'volume_size_gb' not in spec
+        ):
+            self.spec['volume_size_gb'] = 13
+
         # Warn if jump-host is missing
         if not self.has_public_interface and jump_host is None:
             raise ServerError(
